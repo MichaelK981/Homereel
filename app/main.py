@@ -7,13 +7,14 @@ import re
 import threading
 import time
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (StreamingResponse, FileResponse, JSONResponse,
-                               PlainTextResponse, RedirectResponse)
+                               PlainTextResponse, RedirectResponse, Response)
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .database import (DB_PATH, LIBRARY_KINDS, LIBRARY_NAME_RE, RESUME_FINISHED_PERCENT,
                        SKIP_INTRO_SECONDS, WATCHED_PERCENT, add_library, all_settings,
@@ -165,6 +166,8 @@ SECURITY_HEADERS = {
 # browser ignores it anyway, and it must never pin the LAN address.
 HSTS = "max-age=31536000"
 
+MAX_BODY_BYTES = 64 * 1024
+
 
 @app.middleware("http")
 async def transport_security(request: Request, call_next):
@@ -187,6 +190,11 @@ async def transport_security(request: Request, call_next):
             # URLs (.js, .css) — that has looped a site here before.
             return RedirectResponse(target, status_code=308,
                                     headers={"Cache-Control": "no-store"})
+
+    # Nothing here takes an upload: every body is a small JSON object.
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse({"detail": "Request body too large"}, status_code=413)
 
     response = await call_next(request)
     for header, value in SECURITY_HEADERS.items():
@@ -411,58 +419,70 @@ def startup():
 
 # ---------- Auth ----------
 
+# Upper bounds on everything a client sends. The minimums that have friendly
+# messages of their own (password length, blank names) stay as explicit checks
+# in the routes; these are the "nobody legitimately sends this" caps — a
+# megabyte password, for instance, would otherwise go straight into 600k
+# rounds of PBKDF2 on the public sign-in endpoint.
+Password = Annotated[str, Field(max_length=256)]
+Username = Annotated[str, Field(max_length=64)]
+LibraryName = Annotated[str, Field(max_length=64)]
+Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
 class Credentials(BaseModel):
-    username: str
-    password: str
+    # Looser than Username so an account created before the cap still signs in.
+    username: Annotated[str, Field(max_length=128)]
+    password: Password
 
 
 class PasswordChange(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: Password
+    new_password: Password
 
 
 class SecondFactor(BaseModel):
     # Six digits from the authenticator, or one of the backup codes.
-    code: str
+    code: Annotated[str, Field(max_length=32)]
 
 
 class PasswordCheck(BaseModel):
-    password: str
+    password: Password
 
 
 class QuickConnectApprove(BaseModel):
-    token: str
+    token: Annotated[str, Field(max_length=128)]
 
 
 class NewUser(BaseModel):
-    username: str
-    password: str
+    username: Annotated[str, Field(min_length=1, max_length=64)]
+    password: Password
     role: str = "viewer"
     # None means every library, which is what account creation did before
     # access control existed.
-    libraries: list[str] | None = None
+    libraries: Annotated[list[LibraryName], Field(max_length=100)] | None = None
 
 
 class PlayProgress(BaseModel):
     item_id: int
-    position: float                 # seconds into the title
+    position: Seconds               # seconds into the title
     # What the player thinks the runtime is. Only a fallback: see /api/progress.
-    duration: float | None = None
+    duration: Seconds | None = None
 
 
 class LibraryAccess(BaseModel):
-    libraries: list[str]
+    libraries: Annotated[list[LibraryName], Field(max_length=100)]
 
 
 class NewLibrary(BaseModel):
-    label: str
-    path: str
+    label: Annotated[str, Field(max_length=64)]
+    path: Annotated[str, Field(max_length=4096)]
     kind: str = "show"
-    name: str = ""          # derived from the label when left blank
+    name: Annotated[str, Field(max_length=64)] = ""   # derived from the label when left blank
 
 
 class NewProfile(BaseModel):
-    name: str
+    name: Annotated[str, Field(max_length=40)]
 
 
 class ProfileSelection(BaseModel):
@@ -1004,7 +1024,7 @@ def _guess_kind(folder: Path) -> str:
 
 
 @app.get("/api/browse")
-def browse(request: Request, path: str = "/"):
+def browse(request: Request, path: Annotated[str, Query(max_length=4096)] = "/"):
     """Folders the container can actually see, for the library picker.
 
     Browsing beats typing a path here: what is reachable is exactly what the
@@ -1214,7 +1234,7 @@ def list_episodes(show_title: str, request: Request, library: str = "series"):
 # ---------- Browse: every library at once, filterable by genre ----------
 
 @app.get("/api/discover")
-def discover(request: Request, genre: str = None):
+def discover(request: Request, genre: Annotated[str | None, Query(max_length=100)] = None):
     """One grid over every accessible library, movies and shows together.
 
     The genre list always covers everything the account can see, regardless
@@ -1459,7 +1479,7 @@ def detail_for_show(library: str, show_title: str, request: Request):
 
 
 @app.get("/api/search")
-def search(q: str, request: Request):
+def search(request: Request, q: Annotated[str, Query(max_length=200)]):
     """Movies and shows whose title, tagline (overview) or any genre contains
     the query — the same aggregated card shape /api/discover uses, so a show
     is one result here, not one per episode."""
@@ -1890,8 +1910,8 @@ def watched(request: Request):
 
 class ListToggleRequest(BaseModel):
     kind: str            # 'movie' or 'show'
-    library: str
-    ref: str             # movie: item id as a string; show: its title
+    library: LibraryName
+    ref: Annotated[str, Field(max_length=512)]   # movie: item id as a string; show: its title
 
 
 @app.post("/api/list/toggle")
@@ -2228,7 +2248,7 @@ def list_collections(request: Request):
 
 
 @app.get("/api/collection")
-def get_collection(name: str, request: Request):
+def get_collection(request: Request, name: Annotated[str, Query(max_length=512)]):
     """The films in one collection. `name` is a query parameter rather than a
     path segment because TMDB collection titles contain '/' and '&'."""
     require_library(request, "movies")
@@ -2361,6 +2381,10 @@ def stream(item_id: int, request: Request):
             end = int(match.group(2)) if match.group(2) else file_size - 1
 
     end = min(end, file_size - 1)
+    # A start past the end of the file (or after the end it asked for) cannot
+    # be served: say so properly rather than answering with a negative length.
+    if start > end:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
     length = end - start + 1
 
     # Every range request is a sign of life for the Live view, and where in the
