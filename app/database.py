@@ -105,24 +105,25 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at)")
     # A TV's "Quick Connect": the box shows a QR/code, an already-signed-in
     # phone scans it and approves, and the box picks up a real session from
-    # here on its next poll. `session_token` sits here in the clear rather
-    # than hashed like everywhere else in this file — it is the one thing
-    # this table exists to hand back to an unauthenticated caller, so there is
-    # nothing to protect it *from* here that expiry and single-use pickup
-    # (see poll_quick_connect()) do not already cover.
+    # here on its next poll. The session is minted at that poll, not at
+    # approval, so no live session token is ever stored here — `session_token`
+    # is a leftover column from when one was, kept (always NULL) rather than
+    # rebuilding the table.
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS quick_connect (
             token TEXT PRIMARY KEY,       -- hash_token() of the value in the QR
             code TEXT NOT NULL,           -- short, shown beside the QR for a sanity check
             status TEXT NOT NULL DEFAULT 'pending',   -- 'pending' or 'approved'
-            session_token TEXT,           -- set once approved
+            session_token TEXT,           -- unused, always NULL (see above)
             username TEXT,
             created_at TEXT DEFAULT (datetime('now')),
             expires_at TEXT NOT NULL
         )
         """
     )
+    # A pairing approved by an older version still holds a raw token.
+    conn.execute("UPDATE quick_connect SET session_token = NULL WHERE session_token IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_quick_connect_expiry ON quick_connect(expires_at)")
     # One-time codes for the second factor, for when the phone with the
     # authenticator on it is lost, broken or elsewhere. Stored as a SHA-256 of

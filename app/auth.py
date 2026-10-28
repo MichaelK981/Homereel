@@ -639,26 +639,22 @@ def start_quick_connect() -> dict:
 
 
 def approve_quick_connect(token: str, username: str) -> bool:
-    """The phone's side: mint a real session for `username` and attach it to
-    this pairing. False means the code was wrong, expired, or already used —
-    the caller does not get to tell those apart."""
+    """The phone's side: mark this pairing approved for `username`. False
+    means the code was wrong, expired, or already used — the caller does not
+    get to tell those apart.
+
+    No session exists yet: poll_quick_connect() mints it at the moment it is
+    handed to the TV, so a live session token never sits in the database (the
+    sessions table holds only hashes; this one used to hold the raw value)."""
     conn = get_conn()
     try:
-        row = conn.execute(
-            "SELECT 1 FROM quick_connect WHERE token = ? AND status = 'pending' "
-            "AND expires_at > datetime('now')",
-            (hash_token(token),),
-        ).fetchone()
-        if row is None:
-            return False
-        session_token = start_session(username)
-        conn.execute(
-            "UPDATE quick_connect SET status = 'approved', session_token = ?, username = ? "
-            "WHERE token = ?",
-            (session_token, username, hash_token(token)),
+        cur = conn.execute(
+            "UPDATE quick_connect SET status = 'approved', username = ? "
+            "WHERE token = ? AND status = 'pending' AND expires_at > datetime('now')",
+            (username, hash_token(token)),
         )
         conn.commit()
-        return True
+        return cur.rowcount > 0
     finally:
         conn.close()
 
@@ -673,7 +669,7 @@ def poll_quick_connect(token: str) -> dict:
     conn = get_conn()
     try:
         row = conn.execute(
-            "SELECT status, session_token, username FROM quick_connect "
+            "SELECT status, username FROM quick_connect "
             "WHERE token = ? AND expires_at > datetime('now')",
             (hash_token(token),),
         ).fetchone()
@@ -681,11 +677,17 @@ def poll_quick_connect(token: str) -> dict:
             return {"status": "expired"}
         if row["status"] != "approved":
             return {"status": "pending"}
-        conn.execute("DELETE FROM quick_connect WHERE token = ?", (hash_token(token),))
+        # Claim the row before minting anything: of two polls racing here, only
+        # the one whose DELETE actually removed it gets a session.
+        cur = conn.execute("DELETE FROM quick_connect WHERE token = ? AND status = 'approved'",
+                           (hash_token(token),))
         conn.commit()
-        return {"status": "approved", "session_token": row["session_token"], "username": row["username"]}
+        if cur.rowcount == 0:
+            return {"status": "expired"}
     finally:
         conn.close()
+    return {"status": "approved", "session_token": start_session(row["username"]),
+            "username": row["username"]}
 
 
 def logout(token: str):
