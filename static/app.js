@@ -165,8 +165,23 @@ async function loadBrowse(genre = currentGenre) {
       .join("") || '<p class="shelf-empty">Nothing matches that genre yet.</p>';
 }
 
-// Titles go into onclick handlers as single-quoted JS string literals.
-const jsString = (value) => String(value).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+// Titles go into onclick handlers as single-quoted JS string literals — inside
+// a double-quoted HTML attribute, so two layers of escaping, in this order:
+// JS first (backslash, quote, line breaks), then HTML on the result. Without
+// the HTML layer a title containing `"` ends the attribute and whatever follows
+// becomes markup, and an `&#39;` in one decodes back to a bare quote before the
+// JS ever runs. Titles come from filenames and Radarr/Sonarr metadata, so a
+// release name is all it would take.
+const jsString = (value) =>
+  esc(
+    String(value)
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029")
+  );
 
 // Every card's placeholder art: a hue derived from the title, not chosen or
 // random, so the same title always gets the same background — real posters
