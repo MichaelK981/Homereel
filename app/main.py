@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
@@ -27,7 +28,18 @@ from .database import (DB_PATH, LIBRARY_KINDS, LIBRARY_NAME_RE, RESUME_FINISHED_
 from .scanner import run_full_scan, run_partial_scan, summarize
 from . import artwork, auth, subtitles, transcoder, watching
 
-app = FastAPI(title="HomeReel API", version="0.1.0")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    # startup() is defined further down, beside what it starts. Called
+    # directly, so it still holds the server until the library scan is done,
+    # exactly as the old @app.on_event("startup") hook did.
+    startup()
+    yield
+
+
+app = FastAPI(title="HomeReel API", version="0.1.0", lifespan=lifespan)
 
 CHUNK_SIZE = 1024 * 1024  # 1MB
 
@@ -401,7 +413,6 @@ def _cache_bust_static_html():
         page_path.write_text(html)
 
 
-@app.on_event("startup")
 def startup():
     _cache_bust_static_html()
     init_db()

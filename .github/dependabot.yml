@@ -1,0 +1,13 @@
+# Weekly PRs for outdated or vulnerable dependencies. Nothing merges on its
+# own: each PR still needs the tests run and a look before it goes in.
+version: 2
+updates:
+  - package-ecosystem: pip          # requirements.txt + requirements-dev.txt
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker       # the python:3.12-slim base image
+    directory: /
+    schedule:
+      interval: weekly
