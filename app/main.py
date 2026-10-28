@@ -130,6 +130,72 @@ async def require_session(request: Request, call_next):
     return await call_next(request)
 
 
+# 'unsafe-inline' for scripts and styles is not a choice so much as the shape
+# of the UI: every card and button wires itself up with an inline onclick, and
+# the sign-in and profile pages carry their own <script>. What this still buys:
+# nothing loads from anywhere else (cast photos excepted — they are remote
+# image URLs from Radarr/TMDB), no plugins, no <base> hijack, no framing, and
+# fetch/XHR can only talk to this server. blob: is hls.js — its worker and the
+# MediaSource it feeds the <video>.
+CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data:",
+    "media-src 'self' blob:",
+    "worker-src 'self' blob:",
+    "connect-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+))
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+}
+
+# Sent only on responses that went out over HTTPS — on plain LAN HTTP a
+# browser ignores it anyway, and it must never pin the LAN address.
+HSTS = "max-age=31536000"
+
+
+@app.middleware("http")
+async def transport_security(request: Request, call_next):
+    """Registered after require_session, so it wraps it: the 401s and
+    login redirects get these headers too, and an http:// request through the
+    tunnel is sent to https:// before it is asked for a session at all.
+
+    Only a request the trusted proxy says arrived as http:// is redirected.
+    Direct LAN access on the plain port is left alone — that is how the TV
+    and phone apps (and anyone at home) reach it.
+    """
+    if _forwarded_scheme(request) == "http":
+        host = request.headers.get("host", "")
+        if host:
+            target = f"https://{host}{request.url.path}"
+            if request.url.query:
+                target += f"?{request.url.query}"
+            # 308, not 301: keeps the method and body. no-store because
+            # Cloudflare will otherwise cache a redirect for static-looking
+            # URLs (.js, .css) — that has looped a site here before.
+            return RedirectResponse(target, status_code=308,
+                                    headers={"Cache-Control": "no-store"})
+
+    response = await call_next(request)
+    for header, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
+    if _is_https(request):
+        response.headers.setdefault("Strict-Transport-Security", HSTS)
+    return response
+
+
 def current_user(request: Request):
     user = getattr(request.state, "user", None)
     if user is None:                      # unreachable via HTTP; guards direct calls
