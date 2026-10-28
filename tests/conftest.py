@@ -21,6 +21,8 @@ os.environ.update({
     "POSTER_DIR": str(_ROOT / "posters"),
     "TRANSCODE_DIR": str(_ROOT / "transcode"),
     "SCAN_INTERVAL": "0",
+    # The address the proxy_client fixture below connects from.
+    "TRUSTED_PROXIES": "10.9.9.9",
 })
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -66,3 +68,29 @@ def signed_in(client, username, role="viewer"):
     make_user(username, role)
     client.cookies.set(auth.SESSION_COOKIE, auth.start_session(username))
     return client
+
+
+PROXY_IP = "10.9.9.9"
+LAN_IP = "192.168.18.50"
+
+
+def _from_address(app, host):
+    """TestClient always reports its peer as "testclient"; this pins the
+    socket address instead, which is what the trusted-proxy checks look at."""
+    async def wrapped(scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            scope = dict(scope, client=(host, 50000))
+        await app(scope, receive, send)
+    return wrapped
+
+
+@pytest.fixture
+def proxy_client():
+    """Requests arriving from the trusted proxy (the tunnel's cloudflared)."""
+    return TestClient(_from_address(main.app, PROXY_IP))
+
+
+@pytest.fixture
+def lan_client():
+    """Requests hitting the port directly from a LAN address."""
+    return TestClient(_from_address(main.app, LAN_IP))

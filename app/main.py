@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
@@ -193,14 +194,66 @@ def _library_of_kind(request: Request, name: str, kind: str):
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
 
 
+def _proxy_networks(raw: str) -> tuple:
+    """TRUSTED_PROXIES: comma-separated addresses or CIDRs of the reverse
+    proxies in front (the Cloudflare tunnel's cloudflared, typically). Bad
+    entries are dropped with a line in the log rather than taking startup down."""
+    networks = []
+    for entry in filter(None, (part.strip() for part in raw.split(","))):
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            print(f"TRUSTED_PROXIES: ignoring '{entry}', not an address or CIDR", flush=True)
+    return tuple(networks)
+
+
+# Narrower than TRUST_PROXY: the forwarded headers are believed only on
+# connections that really come from one of these. Anything reaching the port
+# directly — the LAN — cannot claim to be someone else, or to be on HTTPS.
+TRUSTED_PROXIES = _proxy_networks(os.environ.get("TRUSTED_PROXIES", ""))
+
+
+def _from_trusted_proxy(request: Request) -> bool:
+    if TRUST_PROXY:
+        return True
+    if not TRUSTED_PROXIES or not request.client:
+        return False
+    try:
+        address = ipaddress.ip_address(request.client.host)
+    except ValueError:
+        return False
+    return any(address in network for network in TRUSTED_PROXIES)
+
+
 def _client_host(request: Request) -> str:
     """Which machine is asking: the socket, or the client the trusted proxy in
     front named. Its first entry is the original client."""
-    if TRUST_PROXY:
+    if _from_trusted_proxy(request):
         forwarded = request.headers.get("x-forwarded-for")
         if forwarded:
             return forwarded.split(",")[0].strip()
     return request.client.host if request.client else ""
+
+
+def _forwarded_scheme(request: Request) -> str | None:
+    """The scheme the browser used to reach the trusted proxy, or None when
+    this request did not come through one (or it did not say)."""
+    if not _from_trusted_proxy(request):
+        return None
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto in ("http", "https"):
+        return proto
+    # Cloudflare's own spelling of the same thing: {"scheme":"https"}.
+    visitor = request.headers.get("cf-visitor", "")
+    for scheme in ("https", "http"):
+        if f'"{scheme}"' in visitor:
+            return scheme
+    return None
+
+
+def _is_https(request: Request) -> bool:
+    """Did the browser reach us over HTTPS — directly or via the proxy?"""
+    return request.url.scheme == "https" or _forwarded_scheme(request) == "https"
 
 
 def _placeholders(values) -> str:
@@ -397,23 +450,27 @@ def _login_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
-def _set_session_cookie(response, token):
+def _set_session_cookie(response, token, request: Request):
     response.set_cookie(
         auth.SESSION_COOKIE,
         token,
         max_age=auth.SESSION_DAYS * 24 * 3600,
         httponly=True,          # not reachable from JS, so XSS cannot lift it
+        # Secure whenever the browser is on HTTPS (via the tunnel), so the
+        # cookie is never sent back over plain http://. LAN HTTP still works.
+        secure=_is_https(request),
         samesite="lax",
         path="/",
     )
 
 
-def _set_profile_cookie(response, profile_id):
+def _set_profile_cookie(response, profile_id, request: Request):
     response.set_cookie(
         auth.PROFILE_COOKIE,
         str(profile_id),
         max_age=auth.PROFILE_DAYS * 24 * 3600,
         httponly=True,
+        secure=_is_https(request),
         samesite="lax",
         path="/",
     )
@@ -440,7 +497,7 @@ def _finish_login(request: Request, username: str, extra: dict = None):
     # the same browser) must not carry over — every sign-in lands on the
     # picker.
     response.delete_cookie(auth.PROFILE_COOKIE, path="/")
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     return response
 
 
@@ -469,6 +526,7 @@ def login(credentials: Credentials, request: Request):
         token,
         max_age=auth.PENDING_MINUTES * 60,
         httponly=True,
+        secure=_is_https(request),
         samesite="lax",
         path="/",
     )
@@ -678,7 +736,7 @@ def select_profile(body: ProfileSelection, request: Request):
     if profile is None:
         raise HTTPException(404, "No such profile")
     response = JSONResponse(dict(profile))
-    _set_profile_cookie(response, profile["id"])
+    _set_profile_cookie(response, profile["id"], request)
     return response
 
 
