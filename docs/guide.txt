@@ -209,13 +209,19 @@ anything at or below it is refused, so a code read over your shoulder is dead
 for the rest of the 30 seconds it would otherwise still be live.
 
 Sessions are server-side rows in SQLite, handed out as an httponly cookie
-lasting SESSION_DAYS (default 30). Signing out revokes the session immediately
+lasting SESSION_DAYS (default 30) - also marked Secure when the browser is on
+HTTPS through a proxy listed in TRUSTED_PROXIES. Signing out revokes the session immediately
 rather than waiting for expiry. The half-finished sign-in between the password
 and the code is a different, much shorter-lived cookie - it expires after
 PENDING_LOGIN_MINUTES (default 10) and can do nothing but finish that sign-in.
 
-Five failed logins for the same username+IP lock that pair out for 60 seconds.
-Wrong codes count towards the same five.
+Five failed logins for the same username+IP lock that pair out for 60 seconds,
+doubling with each further miss up to 15 minutes; twenty misses from one
+address across any usernames lock that address out too. Wrong codes count the
+same way, and so do wrong passwords typed into Settings (changing the password,
+moving the authenticator, new backup codes). Behind the Cloudflare tunnel the
+address is the visitor's own - but only if TRUSTED_PROXIES is set; without it
+every visitor shares the tunnel's address, and its lockout.
 
 
 3.6  Backup codes, and getting back in
@@ -311,10 +317,16 @@ avoids all of it.
                                   password and the 6-digit code before it has
                                   to start over. There is no setting that turns
                                   two-factor off
-  TRUST_PROXY        unset        Set only when a reverse proxy in front sets
-                                  X-Forwarded-For. Without it that header is
-                                  ignored, because otherwise any client can
-                                  choose the address the Live view shows for it
+  TRUSTED_PROXIES    unset        Address(es)/CIDRs of the reverse proxy in
+                                  front (the machine cloudflared runs on).
+                                  Forwarded headers are believed only from
+                                  these. SET IT when HomeReel is reachable
+                                  through a proxy: it makes cookies Secure on
+                                  HTTPS, redirects http:// to https://, sends
+                                  HSTS, and lets the login throttle tell
+                                  visitors apart
+  TRUST_PROXY        unset        Older switch: believe those headers from any
+                                  client. Prefer TRUSTED_PROXIES
   TZ                 Etc/UTC      Container timezone
   RADARR_URL / RADARR_API_KEY               Movies: posters, ratings, collections
   SONARR_URL / SONARR_API_KEY               Series: posters, ratings, banners
@@ -453,7 +465,11 @@ A title plays on a laptop but not on an iPhone or iPad
 
 Locked out after failed logins
   Five failures for the same username and IP lock that pair out for 60
-  seconds. Wrong 6-digit codes count towards the same five. Wait it out.
+  seconds, doubling with each further miss (up to 15 minutes). Wrong 6-digit
+  codes count towards the same five. Wait it out, or restart the container -
+  the counters live in memory. If everyone outside the house is locked out
+  at once, TRUSTED_PROXIES is probably not set, so they all share the
+  tunnel's address.
 
 Forgotten the admin password
   Reset it from the host:

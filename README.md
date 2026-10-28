@@ -69,7 +69,8 @@ uses if you say nothing.
 | `WATCHING_TIMEOUT` | `90` | Seconds of silence before the Live view forgets a viewing |
 | `SESSION_DAYS` | `30` | Session cookie lifetime |
 | `PENDING_LOGIN_MINUTES` | `10` | How long a sign-in may sit between the password and the 6-digit code |
-| `TRUST_PROXY` | unset | Set only when a reverse proxy in front sets `X-Forwarded-For`. Without it that header is ignored, because otherwise any client can choose the address the Live view shows. |
+| `TRUSTED_PROXIES` | unset | Comma-separated addresses or CIDRs of the reverse proxy in front — for a Cloudflare tunnel, the machine `cloudflared` runs on. `X-Forwarded-For`, `X-Forwarded-Proto` and `CF-Visitor` are believed **only on connections from these**, so nobody hitting the port directly can spoof them. **Set it whenever HomeReel is reachable through a proxy:** it is what makes cookies `Secure` on HTTPS, redirects `http://` visits to `https://`, sends HSTS, and lets the login throttle tell visitors apart (without it, every visitor through the tunnel shares the proxy's address — and its lockout). |
+| `TRUST_PROXY` | unset | Older, blunter switch: believe those headers from *any* client. Prefer `TRUSTED_PROXIES`. |
 | `TZ` | `Etc/UTC` | Container timezone |
 | `RADARR_URL` / `RADARR_API_KEY` | — | Movies: posters, ratings, collections |
 | `SONARR_URL` / `SONARR_API_KEY` | — | Series: posters, ratings, episode banners and titles |
@@ -505,7 +506,10 @@ enumerated with a stopwatch.
 **Sessions** hand the browser an opaque `secrets.token_urlsafe(32)` and nothing
 else — no username, no role, no claims. The cookie is `HttpOnly` (an XSS cannot
 read it) and `SameSite=Lax` (which is what makes CSRF a non-issue here), and
-lasts `SESSION_DAYS`. Every request re-reads the session row, and library grants
+lasts `SESSION_DAYS`. When the browser is on HTTPS — through a proxy listed in
+`TRUSTED_PROXIES` — it is also `Secure`, so it is never sent back over plain
+`http://`; direct LAN HTTP keeps working without it. Every request re-reads the
+session row, and library grants
 are read fresh alongside it rather than baked in at login.
 
 **Only a SHA-256 of each token is stored.** The database therefore holds nothing
@@ -516,10 +520,26 @@ nothing to iterate through and no reason to make every request pay for
 stretching. Databases written before this are converted in place on first start,
 which uses the raw token that is already there, so the upgrade signs nobody out.
 
-Failed logins are throttled 5 per username+IP per 60 seconds, and expired
-sessions are swept on each successful login. Wrong-password probes count too
-wherever the password is re-checked — changing it, or setting up a new
-authenticator — so a stolen session cannot be used to guess it unthrottled.
+Failed logins are throttled: 5 misses for one username from one address lock
+that pair out for 60 seconds, doubling with every further miss up to 15
+minutes, and 20 misses from one address across *any* usernames lock that
+address out too. Wrong 2FA codes count the same way. Behind a proxy the address
+is the visitor's, taken from the proxy's `X-Forwarded-For` — which is why
+`TRUSTED_PROXIES` matters. Expired sessions are swept on each successful login.
+Wrong-password probes count too wherever the password is re-checked — changing
+it, moving to a new authenticator, issuing new backup codes — and are refused
+while locked, so a stolen session cannot be used to guess it unthrottled.
+
+**Headers and transport.** Every response carries a Content-Security-Policy
+(nothing loads from other origins except cast photos; no framing, no plugins;
+`fetch` talks to this server only — scripts and styles have to allow
+`'unsafe-inline'`, because the UI wires itself up with inline `onclick`
+handlers), plus `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`
+and `Permissions-Policy`. HSTS goes out on HTTPS responses only. A visit the
+trusted proxy reports as `http://` gets a `308` to `https://` (marked
+`no-store`, so Cloudflare never caches it). Request bodies are capped at
+64 KiB and every field has a length limit — the sign-in password above all,
+since it goes straight into 600,000 rounds of PBKDF2.
 
 ## Two-factor authentication
 
@@ -597,7 +617,9 @@ instead of typing a username, password and 2FA code with a remote.
    real session — this is why it is not in the public path list the way the
    other two are: the phone already proved who it is, and that is who the new
    session belongs to.
-4. The next poll answers `{status: "approved", session_token, username}`. The
+4. The next poll answers `{status: "approved", session_token, username}` — the
+   session is created at that moment, not at approval, so a live session token
+   is never stored in the database. The
    device stores `session_token` as its own `mms_session` cookie value
    directly — there is no `Set-Cookie` here, since the response reaching an
    unauthenticated poll is a JSON body, not a browser turning a login form
@@ -814,11 +836,11 @@ toolkit isn't wired up correctly) — that's the fastest way to debug it.
   named after the video (`Show.S01E01.jpg`, or `Show.S01E01-thumb.jpg`) beside
   it to override. Unlike posters, Sonarr does not keep a local copy of these, so
   the first sync of a large library pulls a few thousand images off TVDB's CDN.
-- **Session cookies are not `Secure`** — this is a plain-HTTP LAN app. Put it
-  behind TLS before exposing it anywhere else.
-- **The login throttle is in-process** — 5 failures per username+IP for 60
-  seconds, but the counter resets when the container restarts and would not be
-  shared between uvicorn workers if you ever ran more than one.
+- **Session cookies are only `Secure` behind a trusted proxy on HTTPS** — on
+  plain LAN HTTP they cannot be. Set `TRUSTED_PROXIES` when exposing it.
+- **The login throttle is in-process** — see Authentication — so it resets when
+  the container restarts and would not be shared between uvicorn workers if you
+  ever ran more than one.
 - **Changing a password does not sign that user's other sessions out.** Deleting
   the account does.
 - **No subtitle handling yet.**
@@ -834,7 +856,21 @@ toolkit isn't wired up correctly) — that's the fastest way to debug it.
 
 The whole front end is three files in `static/`: `index.html`, `style.css`,
 `app.js` — plain HTML/CSS/vanilla JS, no build step. Restyle freely; the
-API underneath doesn't change.
+API underneath doesn't change. Anything that puts text from the library into
+markup goes through `esc()`, and into an inline handler through `jsString()`
+(which escapes for the JS string *and* the HTML attribute around it).
+
+## Tests
+
+```
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests
+```
+
+A throwaway database and empty libraries, so nothing touches `/cache`. They
+cover the access-control, throttling, header, input-limit and Quick Connect
+behaviour; one test runs `jsString()` under Node and is skipped where Node is
+not installed. None of it ships in the image.
 
 ## Version history
 
@@ -982,3 +1018,19 @@ before 1.90 predate the repository, so they exist as images only.
 - **1.93 (2026-10-18)** — Reverted 1.92: back to the original reel logo,
   typed "HomeReel" name, tab icon and home-screen icons. Everything else is
   unchanged from 1.91.
+- **Unreleased — security hardening** (branch `security-hardening`). Fixed a
+  stored XSS: titles went into inline `onclick` handlers escaped for JS but
+  not for the HTML attribute, so a `"` in a filename or metadata title could
+  inject markup. New `TRUSTED_PROXIES` setting; with it, cookies are `Secure`
+  on HTTPS, `http://` visits through the proxy get a `308` to `https://`, HSTS
+  is sent, and login throttling counts the real visitor rather than the
+  tunnel. Throttling grew exponential backoff, a per-address cap, and covers
+  the in-session password re-checks it had only claimed to. Security headers
+  and a CSP on every response; size limits on every input (a megabyte password
+  went straight into PBKDF2 before); a proper `416` for a bad byte range.
+  Quick Connect no longer stores a raw session token while waiting for the
+  TV. The transcode error no longer shows the ffmpeg log to the viewer.
+  FastAPI 0.115 → 0.162 (Starlette 1.10) clears 14 known Starlette
+  vulnerabilities; the startup hook is a `lifespan` handler now. Adds a
+  pytest suite, `.env.example` and Dependabot. **Deploy with
+  `TRUSTED_PROXIES` set** (the tunnel's `cloudflared` host).

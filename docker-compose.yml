@@ -27,10 +27,11 @@ services:
       - POSTER_DIR=/cache/posters
       - DB_PATH=/cache/library.db
       - TZ=Etc/UTC
-      # Set only if a reverse proxy in front sets X-Forwarded-For. Without it
-      # that header is ignored — otherwise any client can choose the address
-      # the admin Live view shows for it.
-      # - TRUST_PROXY=true
+      # The reverse proxy in front (e.g. the host cloudflared runs on), as
+      # addresses or CIDRs. Forwarded headers are believed only from these.
+      # Set it when HomeReel is reachable through a proxy: Secure cookies on
+      # HTTPS, http->https redirect, HSTS, per-visitor login throttling.
+      # - TRUSTED_PROXIES=192.0.2.10
       - ENCODER=nvenc            # "cpu" falls back to libx264 with no GPU
       # Seconds between background checks for added/removed media; 0 disables
       # the watcher and leaves scanning to the buttons in the header.
