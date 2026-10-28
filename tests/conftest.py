@@ -42,6 +42,7 @@ def _fresh_throttles():
     """Lockouts are in-process state; one test's failures must not leak into
     the next one's."""
     auth._FAILURES.clear()
+    auth._RATE.clear()
     yield
 
 

@@ -510,10 +510,24 @@ def profiles_page():
 def _login_ip(request: Request) -> str:
     """The address the failed-login throttle counts against.
 
-    The socket, never a header: this one is not for display, and a client that
-    could choose its own key could sidestep the lockout by varying it.
+    The socket, unless the socket is a TRUSTED_PROXIES entry — then the client
+    it names. Behind the Cloudflare tunnel every visitor shares cloudflared's
+    socket address, so counting that would lump all of the internet into one
+    bucket: anyone could lock an account out for everyone. A client hitting
+    the port directly still cannot pick its own key by sending a header.
     """
-    return request.client.host if request.client else ""
+    return _client_host(request)
+
+
+def _recheck_password(request: Request, user, password: str):
+    """The password asked for again inside a session (change password, move
+    the authenticator, new backup codes). Throttled exactly like sign-in, or a
+    stolen session cookie could guess the password underneath it freely."""
+    client_ip = _login_ip(request)
+    locked = auth.is_locked_out(user["username"], client_ip)
+    if locked:
+        raise HTTPException(429, f"Too many failed attempts — try again in {locked}s")
+    return auth.verify_credentials(user["username"], password, client_ip)
 
 
 def _set_session_cookie(response, token, request: Request):
@@ -654,10 +668,13 @@ def logout(request: Request):
 # ---------- Quick Connect (TV sign-in via the phone app) ----------
 
 @app.post("/api/auth/quickconnect/start")
-def quick_connect_start():
+def quick_connect_start(request: Request):
     """A box with no keyboard calls this to get a QR (and a fallback code) to
     put on screen. No session yet, so this is public the same way the sign-in
-    endpoints are — see PUBLIC_PATHS."""
+    endpoints are — see PUBLIC_PATHS. Rate-limited per address, since each call
+    writes a row: a TV asks once per QR, roughly every few minutes."""
+    if not auth.allow_request(f"quickconnect|{_login_ip(request)}", 10, 60):
+        raise HTTPException(429, "Too many pairing requests — wait a minute")
     return auth.start_quick_connect()
 
 
@@ -692,7 +709,7 @@ def move_authenticator(body: PasswordCheck, request: Request):
     working until the new one is confirmed.
     """
     user = current_user(request)
-    if auth.verify_credentials(user["username"], body.password) is None:
+    if _recheck_password(request, user, body.password) is None:
         raise HTTPException(403, "That password is not right")
     return auth.begin_enrolment(user["username"])
 
@@ -712,7 +729,7 @@ def confirm_authenticator(body: SecondFactor, request: Request):
 def replace_backup_codes(body: PasswordCheck, request: Request):
     """Issue a fresh set, invalidating the old one. Shown once."""
     user = current_user(request)
-    if auth.verify_credentials(user["username"], body.password) is None:
+    if _recheck_password(request, user, body.password) is None:
         raise HTTPException(403, "That password is not right")
     return {"backup_codes": auth.issue_backup_codes(user["username"])}
 
@@ -861,7 +878,7 @@ def put_profile_theme(body: ProfileTheme, request: Request):
 @app.post("/api/auth/password")
 def change_password(body: PasswordChange, request: Request):
     user = current_user(request)
-    if auth.verify_credentials(user["username"], body.current_password) is None:
+    if _recheck_password(request, user, body.current_password) is None:
         raise HTTPException(403, "Current password is incorrect")
     if len(body.new_password) < 8:
         raise HTTPException(400, "New password must be at least 8 characters")

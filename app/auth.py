@@ -47,11 +47,21 @@ BACKUP_CODE_COUNT = 10
 BACKUP_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 BACKUP_CODE_LENGTH = 12          # ~59 bits, which is a hash worth storing plain
 
-# Failed logins are throttled per username+IP. In-process and deliberately
-# simple: this is a LAN app, the point is to make guessing tedious.
+# Failed logins are throttled per username+IP, and per IP across every
+# username (one address spraying many accounts). In-process and deliberately
+# simple — it resets on restart — the point is to make guessing tedious.
+# The lockout doubles with each further miss, up to MAX_LOCKOUT_SECONDS.
 _FAILURES = {}
 LOCKOUT_AFTER = 5
 LOCKOUT_SECONDS = 60
+MAX_LOCKOUT_SECONDS = 15 * 60
+IP_LOCKOUT_AFTER = 20
+# Entries untouched this long are forgotten, so the table cannot grow forever.
+FAILURE_MEMORY_SECONDS = 24 * 3600
+
+# Plain request-rate limits (sliding window) for the public endpoints that do
+# not check a password at all — see allow_request().
+_RATE = {}
 
 
 def hash_token(token: str) -> str:
@@ -264,25 +274,71 @@ def _throttle_key(username, client_ip):
     return f"{username}|{client_ip}"
 
 
+def _ip_key(client_ip):
+    # "|" cannot start a username's key the same way: usernames are non-empty.
+    return f"|{client_ip}"
+
+
+def _seconds_left(key) -> int:
+    entry = _FAILURES.get(key)
+    if not entry:
+        return 0
+    return max(int(entry["until"] - time.time()), 0)
+
+
 def is_locked_out(username, client_ip) -> int:
     """Seconds left on the lockout, 0 if not locked."""
-    entry = _FAILURES.get(_throttle_key(username, client_ip))
-    if not entry or entry["count"] < LOCKOUT_AFTER:
-        return 0
-    remaining = int(entry["until"] - time.time())
-    return max(remaining, 0)
+    left = _seconds_left(_throttle_key(username, client_ip))
+    if client_ip:
+        left = max(left, _seconds_left(_ip_key(client_ip)))
+    return left
+
+
+def _bump(key, threshold):
+    now = time.time()
+    entry = _FAILURES.setdefault(key, {"count": 0, "until": 0, "last": now})
+    entry["count"] += 1
+    entry["last"] = now
+    if entry["count"] >= threshold:
+        doublings = min(entry["count"] - threshold, 10)
+        entry["until"] = now + min(LOCKOUT_SECONDS * 2 ** doublings, MAX_LOCKOUT_SECONDS)
+
+
+def _forget_stale_failures():
+    cutoff = time.time() - FAILURE_MEMORY_SECONDS
+    for key in [k for k, e in _FAILURES.items() if e["last"] < cutoff and e["until"] < time.time()]:
+        del _FAILURES[key]
 
 
 def _record_failure(username, client_ip):
-    key = _throttle_key(username, client_ip)
-    entry = _FAILURES.setdefault(key, {"count": 0, "until": 0})
-    entry["count"] += 1
-    if entry["count"] >= LOCKOUT_AFTER:
-        entry["until"] = time.time() + LOCKOUT_SECONDS
+    if len(_FAILURES) > 10_000:
+        _forget_stale_failures()
+    _bump(_throttle_key(username, client_ip), LOCKOUT_AFTER)
+    if client_ip:
+        _bump(_ip_key(client_ip), IP_LOCKOUT_AFTER)
 
 
 def _clear_failures(username, client_ip):
+    # Only this account's count: a correct password for one account must not
+    # wipe the address's tally of misses against all the others.
     _FAILURES.pop(_throttle_key(username, client_ip), None)
+
+
+def allow_request(key: str, limit: int, window_seconds: int) -> bool:
+    """True if `key` has made fewer than `limit` calls in the last window, and
+    counts this one. For public endpoints that create state without checking
+    a password (Quick Connect pairing), where a lockout makes no sense."""
+    now = time.time()
+    if len(_RATE) > 10_000:
+        for stale in [k for k, hits in _RATE.items() if not hits or hits[-1] < now - window_seconds]:
+            del _RATE[stale]
+    hits = [t for t in _RATE.get(key, ()) if t > now - window_seconds]
+    if len(hits) >= limit:
+        _RATE[key] = hits
+        return False
+    hits.append(now)
+    _RATE[key] = hits
+    return True
 
 
 def verify_credentials(username: str, password: str, client_ip: str = ""):
