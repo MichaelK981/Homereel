@@ -2470,10 +2470,15 @@ def transcode_playlist(item_id: int, quality: str, start: int, audio: int, reque
     work_dir = transcoder.start_transcode(item_id, quality, source_path, start, audio)
 
     if not transcoder.wait_for_playlist(work_dir):
+        # The log tail names server paths and ffmpeg internals — useful in
+        # `docker logs`, none of the viewer's business.
         log_tail = transcoder.get_last_log_lines(work_dir)
+        if log_tail:
+            print(f"transcode {item_id}/{quality}/{start}/{audio} failed to start:\n{log_tail}",
+                  flush=True)
         raise HTTPException(
             503,
-            f"Transcode failed to start. ffmpeg log tail:\n{log_tail}"
+            "Transcode failed to start — the server log has the details"
             if log_tail else "Transcode did not start in time — try again",
         )
 

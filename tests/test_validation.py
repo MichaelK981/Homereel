@@ -64,3 +64,18 @@ def test_unsatisfiable_range_gets_416(client, tmp_path_factory):
     assert response.headers["content-range"] == "bytes */10"
     response = client.get(f"/stream/{item_id}", headers={"range": "bytes=2-5"})
     assert response.status_code == 206 and response.content == b"2345"
+
+
+def test_transcode_failure_does_not_leak_the_ffmpeg_log(client, tmp_path_factory, monkeypatch):
+    from app import transcoder
+    item_id = _movie(tmp_path_factory)
+    signed_in(client, "admin1", role="admin")
+    client.cookies.set("mms_profile", str(_profile_id("admin1")))
+    monkeypatch.setattr(transcoder, "start_transcode", lambda *a: tmp_path_factory.mktemp("t"))
+    monkeypatch.setattr(transcoder, "wait_for_playlist", lambda work_dir: False)
+    monkeypatch.setattr(transcoder, "get_last_log_lines",
+                        lambda work_dir: "Error opening /secret/server/path/Film.mkv")
+    monkeypatch.setattr(transcoder, "probe_duration", lambda path: 100)
+    response = client.get(f"/transcode/{item_id}/1080p/0/0/playlist.m3u8")
+    assert response.status_code == 503
+    assert "/secret/server/path" not in response.text
