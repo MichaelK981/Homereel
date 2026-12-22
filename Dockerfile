@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 LABEL org.opencontainers.image.source="https://github.com/MichaelK981/Homereel" \
       org.opencontainers.image.description="HomeReel - self-hosted media server"
