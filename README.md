@@ -1018,7 +1018,7 @@ before 1.90 predate the repository, so they exist as images only.
 - **1.93 (2026-10-18)** — Reverted 1.92: back to the original reel logo,
   typed "HomeReel" name, tab icon and home-screen icons. Everything else is
   unchanged from 1.91.
-- **Unreleased — security hardening** (branch `security-hardening`). Fixed a
+- **1.94 (2026-12-22)** — Security hardening. Fixed a
   stored XSS: titles went into inline `onclick` handlers escaped for JS but
   not for the HTML attribute, so a `"` in a filename or metadata title could
   inject markup. New `TRUSTED_PROXIES` setting; with it, cookies are `Secure`
