@@ -1,4 +1,4 @@
-fastapi==0.162.0
+fastapi==0.168.3
 uvicorn[standard]==0.54.0
 # Only to draw the two-factor enrolment QR. Pure Python, no dependencies of
 # its own — everything else in app/totp.py is stdlib hmac and base64.
