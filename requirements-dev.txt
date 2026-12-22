@@ -1,5 +1,5 @@
 # Test-only tools; not installed in the image (the Dockerfile copies app/ and
 # static/ only). Run with: pip install -r requirements.txt -r requirements-dev.txt
 # then: python -m pytest tests
-pytest==9.0.3
+pytest==9.2.0
 httpx==0.28.1
